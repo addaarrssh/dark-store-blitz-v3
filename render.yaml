@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: dark-store-blitz-v3
+    name: dark-store-blitz-v2
     env: node
     plan: free
     buildCommand: ""

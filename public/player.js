@@ -24,7 +24,8 @@
   var pend = [];          // layout changes sent but not confirmed yet
   var D = null;           // route draft {id, k, mode, trip, r:{a,b,c}, m:{a,b,c}}
   var seenGot = {}, lastCtx = '', seenForce = false, seenT = 0;
-  var sending = false, armed = false, armT = 0;
+  var sending = false, armed = false, armT = 0, sentAt = 0, held = false;
+  var HOLD_TEXT = 'The game server restarted. Wait a moment: the organiser is bringing the game back.';
   var lastRouteSig = null;
   var rvKey = '', rvTok = 0, rvDone = false, rvCounted = '';
   var boardSig = '';
@@ -283,20 +284,30 @@
   }
 
   // ------------------------------------------------------------------ connection
-  function start(m) {
+  function start(m, adapter) {
     me = m; V = null; cache = {}; scShown = null; boardSig = ''; rvKey = ''; finalFx = false; lastRouteSig = null; lastCtx = '';
     rankSeen = -1; traceSig = '';
     $('board').innerHTML = '';
     show('join', false); show('app', false); show('wait', true);
     $('wait').textContent = 'Connecting…';
-    conn = K.connect({ key: m.k, role: 'player', onView: onView, onStatus: onStatus, onGone: onGone });
+    held = false;
+    // adapter: a casual game (arcade.js) feeds this same screen; without one it is the live event as always
+    var cbs = { key: m.k, role: 'player', onView: onView, onStatus: onStatus, onGone: onGone, onHold: onHold };
+    conn = adapter ? adapter(cbs) : K.connect(cbs);
     wakeSync();
+  }
+  // back to the home screen (casual games, or "Other ways to play")
+  function toHome(note) {
+    showJoin(note);
+    if (window.Arcade) window.Arcade.home(note);
   }
   function onGone() {
     conn = null;
+    if (me && me.arc) { toHome('That game has closed. Start a new one.'); return; }
     keyStore.clear();
     showJoin('Your team is not in the game any more. The organiser removed it or started a new game. Join again.');
   }
+  function onHold(h) { held = h; onStatus(status); }
   function onStatus(s) {
     status = s;
     var c = $('conn'), strip = $('strip');
@@ -306,14 +317,18 @@
     else {
       strip.hidden = false;
       strip.className = 'strip' + (s === 'polling' ? ' polling' : '');
-      strip.textContent = s === 'polling' ? 'Reconnecting… you can keep playing.' : 'No connection. Check the Wi-Fi. This screen shows the last thing it received.';
+      strip.textContent = held && s !== 'offline' ? HOLD_TEXT : s === 'polling' ? 'Reconnecting… you can keep playing.' : 'No connection. Check the Wi-Fi. This screen shows the last thing it received.';
     }
-    if (!V) $('wait').textContent = s === 'offline' ? 'Cannot reach the game. Check you are on the same Wi-Fi as the organiser.' : 'Connecting…';
+    if (!V) {
+      if (held && s !== 'offline') $('wait').innerHTML = esc(HOLD_TEXT) + '<br><br><button type="button" class="link" data-act="leave">Not your game? Join again</button>';
+      else $('wait').textContent = s === 'offline' ? 'Cannot reach the game. Check you are on the same Wi-Fi as the organiser.' : 'Connecting…';
+    }
   }
   function onView(v) {
     if (!v || !v.team) return;
     var prev = V;
     V = v;
+    if (window.Arcade) window.Arcade.onView(v);
     changes(prev, v);
     checkRank(v);
     if (!prev) { show('wait', false); show('app', true); }
@@ -341,7 +356,7 @@
     else if (v.phase === 'locked' && pr === 'layout') { K.sound('buzzer'); K.vibrate(250); }
     else if (v.phase === 'layout' && pr === 'lobby') { K.sound('pop'); K.vibrate(150); }
     if (v.phase === 'order' && pr === 'order' && rid === prid) {
-      if (v.mine && !prev.mine && !sending) K.toast('A teammate handed in for your team.', 'ok');
+      if (v.mine && !prev.mine && !sending) K.toast(Date.now() - sentAt < 30000 ? 'Your route WAS handed in.' : 'A teammate handed in for your team.', 'ok');
       if (!v.mine && prev.mine) K.toast('Your hand-in was cleared. You can walk this order again.');
     }
     if (v.msg && (!prev.msg || prev.msg.at !== v.msg.at)) { K.vibrate(80); K.sound('pop'); }
@@ -365,10 +380,11 @@
     return out;
   }
   function draftFor(R, L) {
-    if (D && D.id === R.id && D.k === me.k) return D;
+    var sa = (V && V.sa) || 0;       // a replayed order starts with an empty map, not with the old finished route
+    if (D && D.id === R.id && D.k === me.k && D.sa === sa) return D;
     var s = draftStore.get(), keys = ['a', 'b', 'c'], i, x, rt;
-    D = { id: R.id, k: me.k, mode: null, trip: 0, r: { a: [G.START], b: [G.START], c: [G.START] }, m: { a: [], b: [], c: [] }, cleared: null };
-    if (s && s.id === R.id && s.k === me.k && s.r && typeof s.r === 'object') {
+    D = { id: R.id, k: me.k, sa: sa, mode: null, trip: 0, r: { a: [G.START], b: [G.START], c: [G.START] }, m: { a: [], b: [], c: [] }, cleared: null };
+    if (s && s.id === R.id && s.k === me.k && (s.sa || 0) === sa && s.r && typeof s.r === 'object') {
       if (R.double && (s.mode === 'A' || s.mode === 'B')) D.mode = s.mode;
       if (D.mode === 'B' && G.missing(R.a.concat(R.b), L).length) D.mode = null;
       D.trip = s.trip === 1 ? 1 : 0;
@@ -708,9 +724,11 @@
     conn.send(body).then(function (r) {
       if (r.ok) { K.sound('done'); K.vibrate([60, 40, 60]); K.confetti({ count: 40, ms: 1500 }); }
       else if (!r.gone) {
-        K.toast(r.net ? 'No connection: your route was NOT handed in. Tap Hand in again.' : r.err, 'bad');
+        // no reply does not mean it did not arrive: ask the server before telling the team to walk again
+        K.toast(r.net ? 'No reply from the game. Checking if your route arrived… If this screen still shows Hand in, tap it again.' : r.err, 'bad');
         K.sound('error');
-        if (!r.net && conn) conn.refresh();
+        if (r.net) sentAt = Date.now();
+        if (conn) conn.refresh();
       }
       sending = false;
       render();
@@ -946,12 +964,14 @@
   // ------------------------------------------------------------------ taps
   function onAct(act, el) {
     var v = V, p, d, R;
+    if (act === 'home') { toHome(''); return; }
     if (act === 'promo') { hidePromo(); return; }
     if (act === 'rules') { ui.sheet = ui.sheet === 'rules' ? null : 'rules'; if (ui.sheet) ui.sel = null; render(); if (!v) renderSheet(); return; }
     if (act === 'close') { ui.sheet = null; ui.sel = null; ui.pick = null; render(); return; }
     if (act === 'mute') { K.mute(!K.mute()); if (!K.mute()) K.sound('pop'); renderSheet(); return; }
     if (act === 'oknew') { ui.newTeam = null; render(); return; }
     if (act === 'leave') {
+      if (me && me.arc) { if (window.Arcade) window.Arcade.leave(); return; }
       if (!window.confirm('Leave team "' + (me ? me.name : '') + '" on this phone? Your team stays in the game. You can join it again with the same name and PIN.')) return;
       keyStore.clear();
       ui.newTeam = null;
@@ -1028,7 +1048,8 @@
   }
   clockH = K.clock($('tm'), function () { return V; }, { hurry: 10, sound: true, onZero: function () { setTimeout(zeroCheck, 1200); setTimeout(zeroCheck, 4000); } });
   setInterval(tickFlags, 250);
+  window.PlayerApp = { start: start, showJoin: showJoin, toHome: toHome };
   var saved = keyStore.get();
-  if (saved && typeof saved.k === 'string' && saved.k) start({ k: saved.k, name: saved.name || '' });
-  else showJoin('');
+  if (saved && typeof saved.k === 'string' && saved.k) start({ k: saved.k, name: saved.name || '' });   // a live-event phone comes straight back
+  else if (!(window.Arcade && window.Arcade.boot())) showJoin('');
 })();

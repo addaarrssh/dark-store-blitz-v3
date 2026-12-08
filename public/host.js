@@ -26,6 +26,7 @@
   // ------------------------------------------------------------------ sign in
   function showLogin(note) {
     if (conn) { conn.close(); conn = null; }
+    autoOn = false; stopAuto();
     V = null; prevPhase = null; prevRound = null; hostKey = '';
     closeDialog(null);
     show($('help'), false); show($('rules'), false);
@@ -151,6 +152,8 @@
     PHASES.forEach(function (p) { show($('s-' + p), p === v.phase); });
     if (v.phase !== 'lobby') show($('rules'), false);         // the rules are only on the wall before Round 1 starts
     if (v.phase !== 'order' && duelSig) dropDuel();           // the live showdown maps go when the order closes
+    if (changed || rid !== prevRound) stopAuto();
+    syncAuto(v);
 
     renderTop(v);
     renderDock(v);
@@ -256,16 +259,19 @@
       else h += btn('final', '🏁 Show final results', { primary: true, tip: 'End the game and open the podium' });
       var canReopen = v.ri < 0 && !v.done.length;
       h += btn('reopen', '↩ Reopen layouts for 5 min', { off: !canReopen, tip: canReopen ? 'Let teams fix their store for 5 more minutes' : 'Not possible once an order has been played' });
+      h += btn('auto', autoLabel(v), { hot: autoOn, tip: autoOn ? 'Automatic mode is ON — click to switch OFF' : 'Run orders automatically (1 min each, 20 s between orders)' });
     } else if (p === 'order') {
       h += btn('addtime', '+30 s', { v: 30, off: noTime, tip: 'Add 30 seconds to the clock' });
       h += pauseBtn;
       h += btn('end', '⏹ End order now', { primary: true, tip: 'Close this order early. Teams that have not handed in get 0 for it.' });
+      h += btn('auto', autoLabel(v), { hot: autoOn, tip: autoOn ? 'Automatic mode is ON — click to switch OFF' : 'Run orders automatically (1 min each, 20 s between orders)' });
     } else if (p === 'reveal') {
       nx = nextIndex(v);
       if (nx != null) h += btn('next', '▶ Next: ' + esc(publicLabel(v, nx)), { primary: true, tip: 'Send the next order to every phone and start its clock. You are asked first.' });
       else h += btn('final', '🏁 Show final results', { primary: true, tip: 'End the game and open the podium' });
       h += btn('replay', '↻ Replay best run', { off: !v.spotlight, tip: 'Show the best route of this round again on the map' });
       if (nx != null) h += btn('final', '🏁 Final results', { tip: 'End the game early and open the podium' });
+      h += btn('auto', autoLabel(v), { hot: autoOn, tip: autoOn ? 'Automatic mode is ON — click to switch OFF' : 'Run orders automatically (1 min each, 20 s between orders)' });
     } else if (p === 'final') {
       var places = podiumPlaces(v), left = places - ui.finalStep;
       // the button rests for a moment after each reveal, so a double click (or N pressed twice) cannot show two places at once
@@ -806,6 +812,51 @@
     if (ui.drawer && V) renderDrawer(V);
   }
 
+  // ------------------------------------------------------------------ automatic mode (runs orders + 20s reveal wait)
+  var autoOn = false, autoAt = 0, autoTimer = 0, autoTick = 0, autoBusy = false;
+  var AUTO_LOCK_MS = 2000, AUTO_REVEAL_MS = 20000;
+  function autoLabel(v) {
+    if (!autoOn) return '🤖 Auto: OFF';
+    if (v && v.phase === 'order') return '🤖 Auto: ON · running';
+    if (autoAt > 0) return '🤖 Auto: ON · next in ' + Math.max(1, Math.ceil((autoAt - Date.now()) / 1000)) + 's';
+    return '🤖 Auto: ON';
+  }
+  function stopAuto() {
+    clearTimeout(autoTimer); autoTimer = 0;
+    clearInterval(autoTick); autoTick = 0;
+    autoAt = 0; autoBusy = false;
+  }
+  function runAutoStep() {
+    if (!autoOn || !V || autoBusy) return;
+    if (V.phase !== 'locked' && V.phase !== 'reveal') { stopAuto(); return; }
+    if (!$('dlg').hidden) { autoAt = Date.now() + 1000; autoTimer = setTimeout(runAutoStep, 1000); return; }
+    stopAuto();
+    var nx = nextIndex(V);
+    autoBusy = true;
+    if (nx != null) startRound(nx).then(function () { autoBusy = false; if (V) syncAuto(V); });
+    else send({ a: 'hfinal' }).then(function () { autoBusy = false; });
+  }
+  function syncAuto(v) {
+    if (!autoOn || !v || v.phase === 'lobby' || v.phase === 'layout' || v.phase === 'final') {
+      if (v && (v.phase === 'lobby' || v.phase === 'final')) autoOn = false;
+      stopAuto(); return;
+    }
+    if (v.phase === 'order') { stopAuto(); return; }
+    if (v.phase === 'locked' || v.phase === 'reveal') {
+      if (autoAt > 0 && Date.now() >= autoAt && !autoBusy) { runAutoStep(); return; }
+      if (!autoAt && !autoBusy) {
+        var delay = v.phase === 'locked' ? AUTO_LOCK_MS : AUTO_REVEAL_MS;
+        autoAt = Date.now() + delay;
+        autoTick = setInterval(function () {
+          if (!V) return;
+          if (autoAt > 0 && Date.now() >= autoAt && !autoBusy) runAutoStep();
+          else renderDock(V);
+        }, 500);
+        autoTimer = setTimeout(runAutoStep, delay);
+      }
+    }
+  }
+
   // ------------------------------------------------------------------ what every control does
   function startRound(i, force) {
     return send({ a: 'hround', i: i, force: !!force }).then(function (r) {
@@ -828,7 +879,8 @@
     joinlock: function () { send({ a: 'hjoin' }).then(function (r) { if (r.ok) Kit.toast(r.joinOpen ? 'Joining is open again.' : 'Joining is locked.', 'ok'); }); },
     addtime: function (v) {
       var s = Number(v) || 0, left = Kit.timeLeft(V);
-      var go = function () { send({ a: 'htime', secs: s }).then(function (r) { if (r.ok) Kit.toast((s > 0 ? 'Added ' : 'Removed ') + (Math.abs(s) >= 60 ? many(Math.abs(s) / 60, 'minute') : Math.abs(s) + ' seconds') + '.', 'ok'); }); };
+      if (s < 0 && timeBusy) return;                                  // a double click must not take the time off twice
+      var go = function () { if (s < 0) timeBusy = true; send({ a: 'htime', secs: s }).then(function (r) { timeBusy = false; if (r.ok) Kit.toast((s > 0 ? 'Added ' : 'Removed ') + (Math.abs(s) >= 60 ? many(Math.abs(s) / 60, 'minute') : Math.abs(s) + ' seconds') + '.', 'ok'); }); };
       // taking away more time than is left would end the round on the spot: ask first
       if (s < 0 && left != null && left <= -s * 1000 + 1500) {
         ask({ title: 'Take away ALL the time that is left?', text: 'Only ' + Kit.fmtTime(left) + ' is left on the clock. Taking ' + many(Math.round(-s / 60), 'minute') + ' off ends ' + (V.phase === 'layout' ? 'Round 1' : 'this order') + ' for everybody right now.', ok: 'Yes, end it now', danger: true })
@@ -865,6 +917,13 @@
       var left = (V.duel ? V.duel.teams.length : V.stats.teams) - V.stats.submitted;
       ask({ title: 'End this order now?', text: left > 0 ? many(left, 'team has', 'teams have') + ' not handed in yet and will get 0 for this order.' : 'Every team has handed in.', ok: 'End the order' })
         .then(function (yes) { if (yes) send({ a: 'hend' }); });
+    },
+    auto: function () {
+      if (!V || (V.phase !== 'locked' && V.phase !== 'order' && V.phase !== 'reveal')) return;
+      autoOn = !autoOn;
+      if (!autoOn) { stopAuto(); Kit.toast('Automatic mode is OFF.', 'ok'); renderDock(V); return; }
+      Kit.toast('Automatic mode is ON. Orders will run automatically.', 'ok');
+      syncAuto(V); renderDock(V);
     },
     final: goFinal,
     replay: function () { if (V && V.phase === 'reveal') playSpot(V, true); },
@@ -947,10 +1006,15 @@
       });
     },
     redo: function (id) {
-      var t = teamById(id), R = V.round;
+      var t = teamById(id), R = V.round, ph = V.phase;
       if (!t || !R) return;
       ask({ title: 'Let ' + t.name + ' redo ' + R.label + '?', text: 'Their result for this order is deleted.' + (V.phase === 'order' ? ' They can hand in again while the order is running.' : ' The order is already closed, so they score 0 for it unless you play it again.'), ok: 'Delete the result', danger: true })
-        .then(function (yes) { if (yes) send({ a: 'hredo', tid: id }, 'Result deleted for ' + t.name + '.'); });
+        .then(function (yes) {
+          if (!yes) return;
+          // asked while the order was running, answered after it closed: the team could not hand in again
+          if (ph === 'order' && (!V || V.phase !== 'order' || !V.round || V.round.id !== R.id)) { Kit.toast('The order closed in the meantime. Nothing was deleted.', 'bad'); return; }
+          send({ a: 'hredo', tid: id }, 'Result deleted for ' + t.name + '.');
+        });
     },
     kick: function (id) {
       var t = teamById(id);
@@ -990,11 +1054,13 @@
   var backupStore = Kit.store('dsb_backup');     // {at, boot, teams, phase, ri, game}
   var backupDirty = false, backupBusy = false, backupFail = false, backupAt = 0, askedBoot = '';
   var BACKUP_MS = 8000, BACKUP_OLD = 24 * 3600 * 1000;
+  var timeBusy = false, lastAct = '', lastActAt = 0, TOGGLE = { pause: 1, joinlock: 1, sales: 1 };
   // true while this browser holds a copy of an earlier game that is worth more than what the server has now
   function oldCopy(v) {
     var b = backupStore.get();
     if (!b || !b.game || !b.boot || !v || !v.boot || b.boot === v.boot) return null;
-    if (v.phase !== 'lobby' || !(b.teams > v.teams.length) || Date.now() - b.at > BACKUP_OLD) return null;
+    // worth more: it has more teams, or it was a game in progress (phones that joined again must not hide it)
+    if (v.phase !== 'lobby' || !(b.teams > v.teams.length || (b.phase && b.phase !== 'lobby')) || Date.now() - b.at > BACKUP_OLD) return null;
     return b;
   }
   function clockTime(ms) {
@@ -1053,7 +1119,12 @@
         (now ? 'It REPLACES what is on the server now (' + many(now, 'team') + '). ' : '') +
         'Layouts, scores and team PINs come back. A running clock comes back paused. Phones reconnect by themselves.',
       ok: 'Put the game back', cancel: 'Not now', danger: !!now, type: now && !restarted ? 'RESTORE' : ''
-    }).then(function (yes) { if (yes) doRestore(game); return !!yes; });
+    }).then(function (yes) {
+      // the box may have been open for a while: never replace a game that appeared in the meantime without the full warning
+      if (yes && !now && V && V.teams.length) { Kit.toast('The game changed while this box was open. Nothing was replaced. Try again.', 'bad'); return false; }
+      if (yes) doRestore(game);
+      return !!yes;
+    });
   }
   // called on every view: the server restarted and came back empty, and this browser still has the game
   function offerRestore(v) {
@@ -1067,7 +1138,9 @@
         'Put the game back? Layouts, scores and team PINs come back, a running clock comes back paused, and phones reconnect by themselves.',
       ok: 'Put the game back', cancel: 'Not now'
     }).then(function (yes) {
-      if (yes) doRestore(b.game);
+      // another organiser screen may have put the game back already: do not roll it back from here
+      if (yes && oldCopy(V) !== null) doRestore(b.game);
+      else if (yes) Kit.toast('The game is already running again. Nothing was replaced.', 'ok');
       else Kit.toast('The safety copy is kept. You find it in the Control room.', 'ok');
       if (V) renderSafety(V);
     });
@@ -1132,6 +1205,8 @@
     if (d) { ev.preventDefault(); if (Date.now() - dlgAt > 400) closeDialog(null); return; }
     if (act) {
       if (t.disabled || !ACT[act]) return;
+      // switches: the second click of a double click would undo the first
+      if (TOGGLE[act]) { if (act === lastAct && Date.now() - lastActAt < 600) return; lastAct = act; lastActAt = Date.now(); }
       if (t.tagName === 'BUTTON') { ev.preventDefault(); try { t.blur(); } catch (e) {} }
       if (!V && act !== 'help') return;
       ACT[act](t.getAttribute('data-v'));

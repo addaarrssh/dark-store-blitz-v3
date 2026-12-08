@@ -12,6 +12,9 @@
 const http = require('http'), fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto'), vm = require('vm');
 const Game = require('./game.js');
 const Orders = require('./orders.js');
+// Casual games (solo / friends + AI). Fully separate from the live game below; ARCADE=0 switches them off.
+const Rooms = require('./rooms.js');
+const ARCADE = process.env.ARCADE !== '0';
 
 // Which orders are played: the secret competition set if one was given, otherwise the public practice set (see orders.js).
 let ORDERS;
@@ -313,8 +316,10 @@ const byTotal = (x, y) => y.tot.pts - x.tot.pts || x.tot.meters - y.tot.meters |
 const fullRes = (R, r) => !R.double || r.mode === 'B' || !!(r.route && r.route2);
 // The final results keep the podium secret until the organiser reveals it: places 1..hidden are masked on the phones.
 function podiumHidden() {
-  if (S.phase !== 'final') return 0;
   const places = Math.min(3, S.teams.size);
+  // The showdown result decides the podium, so its reveal keeps the same secret on the phones as the final does.
+  if (S.phase === 'reveal' && DUEL && ROUNDS[S.ri] === DUEL) return places;
+  if (S.phase !== 'final') return 0;
   return places - Math.min(S.podium, places);
 }
 // The scoreboard and everything built from it is worked out once per change, not once per phone.
@@ -415,6 +420,7 @@ function playerBody(t) {
     ok: true, phase: S.phase, endsAt: S.endsAt, pausedLeft: S.pausedLeft, timer: S.timer, demo: S.demo, msg: S.msg,
     ri: S.ri, roundCount: ROUNDS.length, podium: S.phase === 'final' ? S.podium : 0,
     round: R,                                            // null unless an order is running or being revealed
+    sa: R ? S.startedAt : 0,                             // when this order was opened: a replayed order is a new one for the phones
     sales: S.showSales ? SOLD : null,
     team: { name: t.name, layout: t.layout, pts: tot.pts, meters: tot.meters, pen: tot.pen, penList: tot.penList, adj: t.adj,
             rank, top3, devices: x.streams.size, bounty: tot.bounty },
@@ -863,6 +869,7 @@ function hostAct(a, b) {
 function act(b, who) {
   tick();
   const a = typeof b.a === 'string' ? b.a : '';
+  if (Rooms.handles(a)) return ARCADE ? Rooms.act(b, who.ip) : JSON.stringify(fail('Casual games are switched off on this server.'));
   if (a === 'join') return JSON.stringify(join(b, who));
   if (a === 'hlogin') return JSON.stringify(hlogin(b, who.ip, who.local));
   const k = typeof b.k === 'string' ? b.k : '';
@@ -929,6 +936,10 @@ const FILES = {
   '/player.js': ['public/player.js', 'text/javascript'], '/player.css': ['public/player.css', 'text/css'],
   '/host.js': ['public/host.js', 'text/javascript'], '/host.css': ['public/host.css', 'text/css']
 };
+if (ARCADE) Object.assign(FILES, {
+  '/arcade.js': ['public/arcade.js', 'text/javascript'],
+  '/arcade-engine.js': ['public/arcade-engine.js', 'text/javascript']
+});
 function text(res, code, msg, extra) {
   res.writeHead(code, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }, extra));
   res.end(msg);
@@ -1080,6 +1091,7 @@ server.listen(PORT, '0.0.0.0', () => {
       for (const m of [badHost, badTeam, badName]) prune(m);
     }, 60000)
   ];
+  if (ARCADE) Rooms.start();
   const urls = lanUrls();
   console.log('\n  DARK STORE BLITZ is running. Keep this window open.\n');
   console.log('  Organiser screen (this laptop):  http://localhost:' + PORT + '/host');
@@ -1091,7 +1103,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log('\n  To stop the game press Ctrl + C\n');
 
   // Keep-alive ping loop for Render free tier so it never spins down
-  const pingUrl = process.env.RENDER_EXTERNAL_URL || 'https://dark-store-blitz-v3.onrender.com';
+  const pingUrl = process.env.RENDER_EXTERNAL_URL || '';      // set by Render itself: a game on a laptop pings nobody
   if (pingUrl) {
     const proto = pingUrl.startsWith('https') ? require('https') : require('http');
     const pingTimer = setInterval(() => {
@@ -1109,6 +1121,7 @@ function stop() {                    // Ctrl + C: save first, then hang up polit
   stopping = true;
   saveNow();
   for (const t of timers) clearInterval(t);
+  Rooms.stop();
   for (const s of Array.from(hostStreams)) { try { s.res.end(); } catch (e) {} }
   for (const x of live.values()) for (const s of x.streams) { try { s.res.end(); } catch (e) {} }
   console.log('\n  Game saved. Bye!\n');
